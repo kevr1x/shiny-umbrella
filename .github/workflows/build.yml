@@ -1,0 +1,182 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master, glavnaya, главный ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Install Android SDK packages
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager 2>/dev/null | head -n 1)
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find /usr/local/lib/android/sdk/cmdline-tools -name sdkmanager 2>/dev/null | head -n 1)
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Install npm dependencies
+        run: npm install
+
+      - name: Prepare www folder
+        run: |
+          mkdir -p www
+          for f in index.html color-cards.html battleship.html capacitor.config.json tailwind.css manifest.json sw.js icon.png icon-fg.png JetBrainsMono-Regular.ttf JetBrainsMono-Bold.ttf; do
+            if [ -f "$f" ]; then
+              cp "$f" www/
+            fi
+          done
+
+      - name: Add Android platform
+        run: npx cap add android
+
+      - name: Patch MainActivity for Android back gesture
+        run: |
+          MAIN_JAVA=$(find android/app/src/main/java -name "MainActivity.java" | head -n 1)
+          if [ -n "$MAIN_JAVA" ]; then
+            PKG=$(grep -oE 'package [a-zA-Z0-9_.]+' "$MAIN_JAVA" | head -n 1 | awk '{print $2}')
+            [ -z "$PKG" ] && PKG="com.example.app"
+            export MAIN_JAVA PKG
+            python3 - <<'EOF'
+          import os
+          path = os.environ["MAIN_JAVA"]
+          pkg = os.environ["PKG"]
+          q = chr(39)
+          js = (
+              "(function(){try{if(typeof window.__schedBack===" + q + "function" + q +
+              "&&window.__schedBack())return " + q + "1" + q +
+              ";document.dispatchEvent(new Event(" + q + "backbutton" + q +
+              ",{cancelable:true}));return " + q + "0" + q +
+              ";}catch(e){return " + q + "0" + q + ";}})();"
+          )
+          lines = [
+              "package " + pkg + ";",
+              "import android.os.Bundle;",
+              "import androidx.activity.OnBackPressedCallback;",
+              "import com.getcapacitor.BridgeActivity;",
+              "public class MainActivity extends BridgeActivity {",
+              "  @Override protected void onCreate(Bundle savedInstanceState) {",
+              "    super.onCreate(savedInstanceState);",
+              "    getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {",
+              "      @Override public void handleOnBackPressed() {",
+              "        if (getBridge() != null && getBridge().getWebView() != null) {",
+              '          getBridge().getWebView().evaluateJavascript("' + js + '", v -> { if (!"\\"1\\"".equals(v)) { setEnabled(false); MainActivity.super.onBackPressed(); setEnabled(true); } });',
+              "        } else { setEnabled(false); MainActivity.super.onBackPressed(); setEnabled(true); }",
+              "      }",
+              "    });",
+              "  }",
+              "}",
+          ]
+          with open(path, "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          EOF
+          fi
+
+      - name: Sync Capacitor
+        run: npx cap sync android
+
+      - name: Apply clean app icons
+        run: |
+          python3 - <<'EOF'
+          import os, shutil
+
+          res_root = "android/app/src/main/res"
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+          fg_sizes = {
+              "mipmap-mdpi": 108,
+              "mipmap-hdpi": 162,
+              "mipmap-xhdpi": 216,
+              "mipmap-xxhdpi": 324,
+              "mipmap-xxxhdpi": 432,
+          }
+
+          icon_src = "icon.png" if os.path.exists("icon.png") else None
+          fg_src = "icon-fg.png" if os.path.exists("icon-fg.png") else icon_src
+
+          try:
+              from PIL import Image, ImageOps
+              has_pil = True
+          except ImportError:
+              has_pil = False
+
+          bg_rgba = (12, 12, 14, 255)
+
+          for folder, px in sizes.items():
+              out_dir = os.path.join(res_root, folder)
+              os.makedirs(out_dir, exist_ok=True)
+              if icon_src and has_pil:
+                  src_im = Image.open(icon_src).convert("RGBA")
+                  fitted = ImageOps.fit(src_im, (px, px), Image.Resampling.LANCZOS)
+                  canvas = Image.new("RGBA", (px, px), bg_rgba)
+                  canvas.paste(fitted, (0, 0), fitted)
+                  rgb_im = canvas.convert("RGB")
+                  rgb_im.save(os.path.join(out_dir, "ic_launcher.png"))
+                  rgb_im.save(os.path.join(out_dir, "ic_launcher_round.png"))
+              elif icon_src:
+                  shutil.copyfile(icon_src, os.path.join(out_dir, "ic_launcher.png"))
+                  shutil.copyfile(icon_src, os.path.join(out_dir, "ic_launcher_round.png"))
+
+          for folder, px in fg_sizes.items():
+              out_dir = os.path.join(res_root, folder)
+              os.makedirs(out_dir, exist_ok=True)
+              if fg_src and has_pil:
+                  src_fg = Image.open(fg_src).convert("RGBA")
+                  bbox = src_fg.getbbox()
+                  if bbox:
+                      src_fg = src_fg.crop(bbox)
+                  target_px = int(px * 0.68)
+                  fitted_fg = ImageOps.contain(src_fg, (target_px, target_px), Image.Resampling.LANCZOS)
+                  fg_canvas = Image.new("RGBA", (px, px), (0, 0, 0, 0))
+                  fg_canvas.paste(fitted_fg, ((px - fitted_fg.width) // 2, (px - fitted_fg.height) // 2), fitted_fg)
+                  fg_canvas.save(os.path.join(out_dir, "ic_launcher_foreground.png"))
+              elif fg_src:
+                  shutil.copyfile(fg_src, os.path.join(out_dir, "ic_launcher_foreground.png"))
+
+          values_dir = os.path.join(res_root, "values")
+          os.makedirs(values_dir, exist_ok=True)
+          with open(os.path.join(values_dir, "ic_launcher_background.xml"), "w", encoding="utf-8") as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#0c0c0e</color>\n</resources>\n')
+
+          drawable_dir = os.path.join(res_root, "drawable")
+          os.makedirs(drawable_dir, exist_ok=True)
+          with open(os.path.join(drawable_dir, "ic_launcher_background.xml"), "w", encoding="utf-8") as f:
+              f.write('<?xml version="1.0" encoding="utf-8"?>\n<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">\n    <solid android:color="#0c0c0e" />\n</shape>\n')
+
+          print("Icons applied cleanly")
+          EOF
+
+      - name: Build debug APK
+        run: |
+          chmod +x android/gradlew
+          (cd android && ./gradlew assembleDebug)
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
